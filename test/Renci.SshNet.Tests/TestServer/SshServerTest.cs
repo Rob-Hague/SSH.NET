@@ -153,7 +153,7 @@ namespace Renci.SshNet.Tests.TestServer
 
             Assert.AreEqual(input, command.EndExecute(asyncResult));
             Assert.AreEqual(0, command.ExitStatus);
-            Assert.HasCount(3, Server.ReceivedMessages.OfType<ChannelDataMessage>().ToArray());
+            Assert.HasCount(3, Server.ReceivedMessages.OfType<ChannelDataMessage>());
         }
 
         [TestMethod]

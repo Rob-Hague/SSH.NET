@@ -214,6 +214,9 @@ dotnet_diagnostic.S3267.severity = none
 # https://rules.sonarsource.com/csharp/RSPEC-3329/
 dotnet_diagnostic.S3329.severity = none
 
+# S3358: Ternary operators should not be nested
+dotnet_diagnostic.S3358.severity = none
+
 # S3376: Attribute, EventArgs, and Exception type names should end with the type being extended
 # https://rules.sonarsource.com/csharp/RSPEC-3376
 #

@@ -307,7 +307,7 @@ namespace Renci.SshNet.Tests.Classes
 
             using (var inputStream = command.CreateInputStream())
             {
-                inputStream.Write([1, 2, 3, 4], 0, 4); // Regression test against infinite loop (6ee878f3).
+                inputStream.Write([1, 2, 3, 4]); // Regression test against infinite loop (6ee878f3).
             }
 
             Assert.IsTrue(SpinWait.SpinUntil(() => Server.ReceivedMessages.OfType<ChannelEofMessage>().Any(), WaitTimeout));

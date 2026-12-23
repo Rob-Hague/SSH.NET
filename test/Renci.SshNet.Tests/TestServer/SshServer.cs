@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -54,12 +55,14 @@ namespace Renci.SshNet.Tests.TestServer
     public sealed class SshServer : IDisposable
     {
         private const string DefaultIdentification = "SSH-2.0-SshNetTestServer";
+        private const uint DefaultMaximumPacketSize = 32 * 1024;
 
         private static readonly KeyHostAlgorithm HostKey = LoadHostKey();
 
         private readonly Socket _listener;
         private readonly List<SshData> _receivedMessages = new List<SshData>();
         private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1);
+        private readonly ConcurrentDictionary<uint, TaskCompletionSource<ServerChannel?>> _pendingChannelOpens = new();
 
         private Task? _scriptTask;
         private Socket? _socket;
@@ -69,6 +72,7 @@ namespace Renci.SshNet.Tests.TestServer
         private byte[] _serverKeyExchangeInit = Array.Empty<byte>();
         private byte[] _sessionId = Array.Empty<byte>();
 
+        private int _lastChannelNumber;
         private uint _inboundSequence;
         private uint _outboundSequence;
         private bool _strictKeyExchange;
@@ -128,11 +132,11 @@ namespace Renci.SshNet.Tests.TestServer
         /// <summary>
         /// Starts the ordinary conversation in the background with the given channel
         /// request handling as passed to
-        /// <see cref="ServeAsync(Func{ServerChannel, ChannelRequest, Task}?, Func{ServerChannel, ChannelOpenInfo, Task}?, uint)"/>.
+        /// <see cref="ServeAsync(Func{ServerChannel, ChannelRequest, Task}?, Func{ServerChannel, ChannelOpenInfo, Task}?, Func{GlobalRequest, Task}?, uint)"/>.
         /// </summary>
         /// <param name="handleChannelRequest">
         /// <inheritdoc
-        ///   cref="ServeAsync(Func{ServerChannel, ChannelRequest, Task}?, Func{ServerChannel, ChannelOpenInfo, Task}?, uint)"
+        ///   cref="ServeAsync(Func{ServerChannel, ChannelRequest, Task}?, Func{ServerChannel, ChannelOpenInfo, Task}?, Func{GlobalRequest, Task}?, uint)"
         ///   path="/param[@name='handleChannelRequest']/node()"/>
         /// </param>
         public void Start(Func<ServerChannel, ChannelRequest, Task>? handleChannelRequest)
@@ -385,8 +389,9 @@ namespace Renci.SshNet.Tests.TestServer
         }
 
         /// <summary>
-        /// Serves the client until it leaves: refuses its global requests, passes each channel it opens to
-        /// <paramref name="handleChannelOpen"/>, and each channel request to <paramref name="handleChannelRequest"/>.
+        /// Serves the client until it leaves: passes each channel it opens to <paramref name="handleChannelOpen"/>,
+        /// each channel request to <paramref name="handleChannelRequest"/>, and each global request to
+        /// <paramref name="handleGlobalRequest"/>.
         /// </summary>
         /// <remarks>
         /// The handlers run alongside the loop that reads from the client, so they can hold a conversation on
@@ -400,6 +405,10 @@ namespace Renci.SshNet.Tests.TestServer
         /// <param name="handleChannelOpen">
         /// Handles each channel the client opens, confirming or refusing it. By default the server confirms them.
         /// </param>
+        /// <param name="handleGlobalRequest">
+        /// Handles each global request. By default the server refuses them, replying with SSH_MSG_REQUEST_FAILURE
+        /// if it wants a reply.
+        /// </param>
         /// <param name="maximumPacketSize">
         /// The largest channel data the server tells the client to put in one message.
         /// </param>
@@ -407,10 +416,12 @@ namespace Renci.SshNet.Tests.TestServer
         public async Task ServeAsync(
             Func<ServerChannel, ChannelRequest, Task>? handleChannelRequest = null,
             Func<ServerChannel, ChannelOpenInfo, Task>? handleChannelOpen = null,
-            uint maximumPacketSize = 32 * 1024)
+            Func<GlobalRequest, Task>? handleGlobalRequest = null,
+            uint maximumPacketSize = DefaultMaximumPacketSize)
         {
             handleChannelRequest ??= static (channel, request) => request.WantReply ? channel.SendFailureAsync() : Task.CompletedTask;
             handleChannelOpen ??= static (channel, _) => channel.SendOpenConfirmationAsync();
+            handleGlobalRequest ??= request => request.WantReply ? SendAsync(new RequestFailureMessage()) : Task.CompletedTask;
 
             var channels = new Dictionary<uint, ServerChannel>();
             var handlers = new List<Task>();
@@ -423,21 +434,32 @@ namespace Renci.SshNet.Tests.TestServer
 
                     switch (message)
                     {
-                        case GlobalRequestMessage { WantReply: true }:
-                            await SendAsync(new RequestFailureMessage()).ConfigureAwait(false);
+                        case GlobalRequest request:
+                            Handle(() => handleGlobalRequest(request));
                             break;
 
                         case ChannelOpenMessage open:
-                            var openedChannel = new ServerChannel(this, (uint)channels.Count, open.LocalChannelNumber, open.MaximumPacketSize, maximumPacketSize);
+                            var openedChannel = new ServerChannel(this, (uint)Interlocked.Increment(ref _lastChannelNumber), open.LocalChannelNumber, open.MaximumPacketSize, maximumPacketSize);
                             channels.Add(openedChannel.ServerChannelNumber, openedChannel);
 
                             Handle(() => handleChannelOpen(openedChannel, open.Info));
                             break;
 
-                        case ChannelRequest request:
-                            var channel = channels[request.RecipientChannel];
+                        case ChannelOpenConfirmationMessage confirmation:
+                            var confirmedChannel = new ServerChannel(this, confirmation.LocalChannelNumber, confirmation.RemoteChannelNumber, confirmation.MaximumPacketSize, maximumPacketSize);
+                            channels.Add(confirmedChannel.ServerChannelNumber, confirmedChannel);
 
-                            Handle(() => handleChannelRequest(channel, request));
+                            _pendingChannelOpens[confirmation.LocalChannelNumber].SetResult(confirmedChannel);
+                            break;
+
+                        case ChannelOpenFailureMessage failure:
+                            _pendingChannelOpens[failure.LocalChannelNumber].SetResult(null);
+                            break;
+
+                        case ChannelRequest channelRequest:
+                            var channel = channels[channelRequest.RecipientChannel];
+
+                            Handle(() => handleChannelRequest(channel, channelRequest));
                             break;
 
                         case ChannelDataMessage data:
@@ -465,6 +487,11 @@ namespace Renci.SshNet.Tests.TestServer
                     channel.Data.Dispose();
                 }
 
+                foreach (var pendingOpen in _pendingChannelOpens.Values)
+                {
+                    _ = pendingOpen.TrySetCanceled();
+                }
+
                 // A handler's failure is the reason the loop ended.
                 await Task.WhenAll(handlers).ConfigureAwait(false);
             }
@@ -487,6 +514,28 @@ namespace Renci.SshNet.Tests.TestServer
             }
         }
 #pragma warning restore S2190
+
+        /// <summary>
+        /// Opens a channel to the client, and waits for its answer. Needs <see cref="ServeAsync"/> to be running,
+        /// which reads it.
+        /// </summary>
+        /// <returns>
+        /// The channel, or <see langword="null"/> if the client refuses it, in which case the
+        /// <see cref="ChannelOpenFailureMessage"/> is in <see cref="ReceivedMessages"/>. The task does not complete
+        /// while the client gives no answer, and is canceled when the client leaves.
+        /// </returns>
+        public async Task<ServerChannel?> OpenChannelAsync(ChannelOpenInfo info)
+        {
+            var channelNumber = (uint)Interlocked.Increment(ref _lastChannelNumber);
+            var answer = new TaskCompletionSource<ServerChannel?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            _pendingChannelOpens[channelNumber] = answer;
+
+            // Note: the test server does not adjust its window.
+            await SendAsync(new ChannelOpenMessage(channelNumber, uint.MaxValue, DefaultMaximumPacketSize, info)).ConfigureAwait(false);
+
+            return await answer.Task.ConfigureAwait(false);
+        }
 
         public Task SendAsync(Message message)
         {
@@ -683,9 +732,11 @@ namespace Renci.SshNet.Tests.TestServer
                 21 => new NewKeysMessage(),
                 30 => new KeyExchangeEcdhInitMessage(Array.Empty<byte>()),
                 50 => new UserAuthRequest(),
-                80 => new GlobalRequestMessage(),
+                80 => new GlobalRequest(),
                 82 => new RequestFailureMessage(),
                 90 => new ChannelOpenMessage(),
+                91 => new ChannelOpenConfirmationMessage(),
+                92 => new ChannelOpenFailureMessage(),
                 94 => new ChannelDataMessage(),
                 96 => new ChannelEofMessage(),
                 97 => new ChannelCloseMessage(),

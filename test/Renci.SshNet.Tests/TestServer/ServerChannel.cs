@@ -12,7 +12,7 @@ using Renci.SshNet.Messages.Connection;
 namespace Renci.SshNet.Tests.TestServer
 {
     /// <summary>
-    /// The server's end of a channel the client opened.
+    /// The server's end of a channel, whichever end opened it.
     /// </summary>
     public sealed class ServerChannel
     {

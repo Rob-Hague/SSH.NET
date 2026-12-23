@@ -18,7 +18,8 @@ using System.IO;
 namespace Renci.SshNet.Tests.Classes
 {
     /// <summary>
-    /// Starting, stopping and disposing a forwarded port, whatever the kind of port.
+    /// Starting, stopping and disposing a forwarded port, whatever the kind of port. What involves the connections
+    /// of a remote port, which arrive at the server, is in <see cref="ForwardedPortRemoteTest"/>.
     /// </summary>
     [TestClass]
     public class ForwardedPortTest : ForwardedPortTestBase
@@ -65,6 +66,7 @@ namespace Renci.SshNet.Tests.Classes
         [TestMethod]
         [DataRow("Local")]
         [DataRow("Dynamic")]
+        [DataRow("Remote")]
         public void Start_WhenStarted_Throws(string kind)
         {
             StartServer(Echo);
@@ -72,9 +74,12 @@ namespace Renci.SshNet.Tests.Classes
             using var client = new SshClient(Server.CreateConnectionInfo());
             client.Connect();
 
-            using ForwardedPort port = kind == "Local"
-                ? new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80)
-                : new ForwardedPortDynamic("127.0.0.1", 0);
+            using ForwardedPort port = kind switch
+            {
+                "Local" => new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80),
+                "Dynamic" => new ForwardedPortDynamic("127.0.0.1", 0),
+                _ => new ForwardedPortRemote("127.0.0.1", 0, "10.0.0.1", 80),
+            };
             client.AddForwardedPort(port);
             port.Start();
 
@@ -118,11 +123,15 @@ namespace Renci.SshNet.Tests.Classes
         [TestMethod]
         [DataRow("Local")]
         [DataRow("Dynamic")]
+        [DataRow("Remote")]
         public void Start_NotAddedToAClient_Throws(string kind)
         {
-            using ForwardedPort port = kind == "Local"
-                ? new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80)
-                : new ForwardedPortDynamic("127.0.0.1", 0);
+            using ForwardedPort port = kind switch
+            {
+                "Local" => new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80),
+                "Dynamic" => new ForwardedPortDynamic("127.0.0.1", 0),
+                _ => new ForwardedPortRemote("127.0.0.1", 0, "10.0.0.1", 80),
+            };
 
             var exception = Assert.ThrowsExactly<InvalidOperationException>(port.Start);
 
@@ -133,6 +142,7 @@ namespace Renci.SshNet.Tests.Classes
         [TestMethod]
         [DataRow("Local")]
         [DataRow("Dynamic")]
+        [DataRow("Remote")]
         public void Start_AfterTheConnectionIsLost_Throws(string kind)
         {
             StartServer(Echo);
@@ -140,9 +150,12 @@ namespace Renci.SshNet.Tests.Classes
             using var client = new SshClient(Server.CreateConnectionInfo());
             client.Connect();
 
-            using ForwardedPort port = kind == "Local"
-                ? new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80)
-                : new ForwardedPortDynamic("127.0.0.1", 0);
+            using ForwardedPort port = kind switch
+            {
+                "Local" => new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80),
+                "Dynamic" => new ForwardedPortDynamic("127.0.0.1", 0),
+                _ => new ForwardedPortRemote("127.0.0.1", 0, "10.0.0.1", 80),
+            };
             client.AddForwardedPort(port);
 
             using var connectionLost = new ManualResetEventSlim();
@@ -160,6 +173,7 @@ namespace Renci.SshNet.Tests.Classes
         [TestMethod]
         [DataRow("Local")]
         [DataRow("Dynamic")]
+        [DataRow("Remote")]
         public void Start_WhenDisposed_Throws(string kind)
         {
             StartServer(Echo);
@@ -167,9 +181,12 @@ namespace Renci.SshNet.Tests.Classes
             using var client = new SshClient(Server.CreateConnectionInfo());
             client.Connect();
 
-            ForwardedPort port = kind == "Local"
-                ? new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80)
-                : new ForwardedPortDynamic("127.0.0.1", 0);
+            ForwardedPort port = kind switch
+            {
+                "Local" => new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80),
+                "Dynamic" => new ForwardedPortDynamic("127.0.0.1", 0),
+                _ => new ForwardedPortRemote("127.0.0.1", 0, "10.0.0.1", 80),
+            };
             client.AddForwardedPort(port);
 
             port.Dispose();
@@ -227,6 +244,8 @@ namespace Renci.SshNet.Tests.Classes
         [DataRow("Local", "Dispose")]
         [DataRow("Dynamic", "Stop")]
         [DataRow("Dynamic", "Dispose")]
+        [DataRow("Remote", "Stop")]
+        [DataRow("Remote", "Dispose")]
         public void StopOrDispose_WhenNeverStarted_DoesNothing(string kind, string stopOrDispose)
         {
             StartServer(Echo);
@@ -234,9 +253,12 @@ namespace Renci.SshNet.Tests.Classes
             using var client = new SshClient(Server.CreateConnectionInfo());
             client.Connect();
 
-            using ForwardedPort port = kind == "Local"
-                ? new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80)
-                : new ForwardedPortDynamic("127.0.0.1", 0);
+            using ForwardedPort port = kind switch
+            {
+                "Local" => new ForwardedPortLocal("127.0.0.1", 0, "10.0.0.1", 80),
+                "Dynamic" => new ForwardedPortDynamic("127.0.0.1", 0),
+                _ => new ForwardedPortRemote("127.0.0.1", 0, "10.0.0.1", 80),
+            };
 
             var exceptions = new ConcurrentQueue<Exception>();
             port.Exception += (_, e) => exceptions.Enqueue(e.Exception);
@@ -370,7 +392,7 @@ namespace Renci.SshNet.Tests.Classes
 
             if (port is ForwardedPortDynamic)
             {
-                connection.Write([0x04, 0x01, 0, 80, 10, 0, 0, 1, 0x00], 0, 9);
+                connection.Write([0x04, 0x01, 0, 80, 10, 0, 0, 1, 0x00]);
 
                 var reply = new byte[8];
                 connection.ReadExactly(reply, 0, reply.Length);
